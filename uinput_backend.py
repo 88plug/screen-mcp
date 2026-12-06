@@ -110,6 +110,12 @@ def ensure_device(w, h):
             dev = UInput(cap, name="mcp-screen-pointer", version=0x1)
         except Exception:
             return None
+        try:  # python-evdev opens without O_CLOEXEC: the fd would survive screen_reload's execv
+            import fcntl
+
+            fcntl.fcntl(dev.fd, fcntl.F_SETFD, fcntl.fcntl(dev.fd, fcntl.F_GETFD) | fcntl.FD_CLOEXEC)
+        except Exception:
+            pass
         _DEV, _W, _H = dev, w, h
         # NOTE: the ABS range is in NATIVE px. Mutter maps an absolute device across the LOGICAL
         # layout extent — equal to native ONLY when every monitor is scale=1.0 (the case here).

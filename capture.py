@@ -1477,17 +1477,21 @@ def encode_store(img, ox, oy, label, t0, max_edge=None, max_out_kb=None):
 
 def shutdown():
     """Tear down all persistent pipelines and clear the stream cache."""
+    # set_state(NULL) waits for the in-flight buffer, whose _cursor_probe takes _LOCK: tearing
+    # down under _LOCK self-deadlocks. Detach under the lock, tear down outside it (as _drop does).
     with _LOCK:
-        for ent in _PIPES.values():
-            try:
-                ent["pipe"].set_state(Gst.State.NULL)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                os.close(ent["fd"])
-            except Exception:  # noqa: BLE001
-                pass
+        ents = list(_PIPES.values())
         _PIPES.clear()
+    for ent in ents:
+        try:
+            ent["pipe"].set_state(Gst.State.NULL)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            os.close(ent["fd"])
+        except Exception:  # noqa: BLE001
+            pass
+    with _LOCK:
         _LAST_SIG.clear()
         _CHG_SIG.clear()
         _LAST_CHANGE_T.clear()

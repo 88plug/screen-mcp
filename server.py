@@ -1951,6 +1951,90 @@ def _apply_client_limits(params):
         state.log(f"client-limit detection skipped: {type(e).__name__}: {e}")
 
 
+TEARDOWN_TIMEOUT = float(os.environ.get("MCP_SCREEN_TEARDOWN_S", "2.0"))
+HUP_GRACE = 5.0  # stdin hung up but unread lines remain: let the main loop drain them first
+_EXITING = False
+
+
+def _bounded_teardown(timeout=TEARDOWN_TIMEOUT):
+    """Release pipelines + uinput devices, but never wait longer than `timeout`.
+
+    GStreamer set_state(NULL) on a pipewiresrc whose PipeWire daemon died can block forever.
+    Each teardown runs on its own daemon thread so one wedged subsystem neither keeps the
+    process alive nor stops the other from releasing (uinput fds otherwise leak across execv).
+    """
+    import threading
+
+    def _run(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+    ts = [threading.Thread(target=_run, args=(fn,), daemon=True) for fn in (inp.ui.shutdown, capture.shutdown)]
+    for t in ts:
+        t.start()
+    deadline = time.monotonic() + timeout
+    for t in ts:
+        t.join(max(0.0, deadline - time.monotonic()))
+
+
+def _exit_now(code=0, timeout=TEARDOWN_TIMEOUT):
+    """Bounded teardown, then os._exit: skips atexit and non-daemon thread joins, which can hang.
+    A second caller (another signal, the watcher) exits immediately instead of stacking waits."""
+    global _EXITING
+    if _EXITING:
+        os._exit(code)
+        return
+    _EXITING = True
+    try:
+        _bounded_teardown(timeout)
+    finally:
+        os._exit(code)
+
+
+def _stdin_hung_up(fd):
+    """(hung_up, has_unread_data) for fd, without reading it."""
+    import select
+
+    p = select.poll()
+    p.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0))
+    ev = 0
+    for _fd, e in p.poll(0):
+        ev |= e
+    hup = bool(ev & (select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)))
+    return hup, bool(ev & select.POLLIN)
+
+
+def _watch_parent(ppid, on_orphan, interval=2.0, getppid=os.getppid, stdin_fd=None, hup_grace=HUP_GRACE):
+    """Call on_orphan once the parent is gone (we get reparented) or stdin has hung up.
+    Runs on its own thread so it still fires when the main thread is stuck in a C call (where
+    neither Python signal handlers nor the stdin loop can run)."""
+    hup_since = None
+    while getppid() == ppid:
+        if stdin_fd is not None:
+            hup, pending = _stdin_hung_up(stdin_fd)
+            if hup:
+                hup_since = hup_since or time.monotonic()
+                if not pending or time.monotonic() - hup_since >= hup_grace:
+                    break
+        time.sleep(interval)
+    on_orphan()
+
+
+def _signal_pump(rfd, on_signal):
+    """Read the signal wakeup fd: signals are honoured even when the main thread is wedged."""
+    while True:
+        try:
+            if os.read(rfd, 1):
+                break
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+    on_signal()
+
+
 def main():
     import threading
     import atexit
@@ -1961,15 +2045,26 @@ def main():
     ).start()  # kill the cold-start model load
     # Persistent PipeWire pipelines must be released on EVERY exit path or they linger
     # (native GStreamer threads keep pulling screencast buffers + drive the compositor).
-    atexit.register(capture.shutdown)
-    atexit.register(inp.ui.shutdown)
+    # Every exit path is bounded (_exit_now / _bounded_teardown) and none depends on the main
+    # thread: the watcher catches parent death and stdin hang-up, the pump catches signals.
+    atexit.register(_bounded_teardown)
+    threading.Thread(
+        target=_watch_parent,
+        args=(os.getppid(), _exit_now),
+        kwargs={"stdin_fd": sys.stdin.fileno()},
+        daemon=True,
+    ).start()
 
     def _bye(*_a):
-        try:
-            capture.shutdown()
-        finally:
-            os._exit(0)
+        _exit_now(0)
 
+    try:
+        rfd, wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        os.set_blocking(rfd, True)
+        signal.set_wakeup_fd(wfd, warn_on_full_buffer=False)
+        threading.Thread(target=_signal_pump, args=(rfd, _exit_now), daemon=True).start()
+    except Exception:
+        pass
     for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         try:
             signal.signal(_sig, _bye)
@@ -2028,8 +2123,7 @@ def main():
                             + "\n"
                         )
                         sys.stdout.flush()
-                        capture.shutdown()
-                        inp.ui.shutdown()  # release uinput devices so reload doesn't leak them
+                        _bounded_teardown()  # release pipelines + uinput so reload doesn't leak them
                     except Exception:
                         pass
                     # execv keeps os.environ but NOT interpreter state, and the client
@@ -2097,8 +2191,7 @@ def main():
                     error={"code": -32601, "message": f"unknown method {method}"},
                 )
     finally:
-        capture.shutdown()
-        os._exit(0)
+        _exit_now(0)
 
 
 if __name__ == "__main__":

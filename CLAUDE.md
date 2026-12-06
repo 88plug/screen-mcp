@@ -69,6 +69,11 @@ Module map:
   starves concurrent streams. `capture.shutdown()` must run on **every** server exit path
   (stdin EOF, signals, atexit) or the pipelines leak and keep pulling 4K buffers — this was
   the v1.0 live bug. Don't remove the try/finally + signal handlers + `os._exit(0)` in `main()`.
+  **Every exit path must also be BOUNDED** (`_exit_now` / `_bounded_teardown`, cap
+  `MCP_SCREEN_TEARDOWN_S`, default 2s): `set_state(NULL)` on a pipewiresrc whose PipeWire died
+  blocks forever under `capture._LOCK`, so an unbounded teardown left an orphan with 120 parked
+  threads ignoring SIGTERM for 37 days. `_watch_parent` exits when we get reparented, because an
+  orphan's stdin may never reach EOF. Never call `capture.shutdown()` directly on an exit path.
 - **`worldmodel` ≠ ML model.** It's a dHash + SQLite cache. `HAMMING_MAX` default is **5**
   (tightened from 10 in v1.0 — looser values confuse sibling sub-pages of the same app and
   return wrong cached coords). Env override: `MCP_SCREEN_MAP_HAMMING`.
